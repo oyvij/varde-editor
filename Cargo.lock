@@ -3735,7 +3735,7 @@ dependencies = [
 
 [[package]]
 name = "varde"
-version = "0.227.2"
+version = "0.227.3"
 dependencies = [
  "anstream",
  "anyhow",
