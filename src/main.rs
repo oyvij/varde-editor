@@ -318,7 +318,10 @@ fn ignored(root: &Path, contents: &BTreeMap<PathBuf, Vec<Entry>>) -> BTreeSet<Pa
 fn git_status(root: &Path) -> Option<Vec<GitFile>> {
     let repository = git2::Repository::open(root).ok()?;
     let mut options = git2::StatusOptions::new();
-    options.include_untracked(true).include_ignored(false);
+    options
+        .include_untracked(true)
+        .include_ignored(false)
+        .update_index(false);
     let statuses = repository.statuses(Some(&mut options)).ok()?;
     Some(
         statuses
@@ -466,6 +469,7 @@ fn diff_entries(
 ) {
     let mut options = git2::DiffOptions::new();
     options
+        .update_index(false)
         .context_lines(story::CONTEXT_LINES)
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -3355,7 +3359,7 @@ fn read_branches(root: &Path) -> story::Branching {
     let refs = branches
         .flatten()
         .filter_map(|(branch, kind)| {
-            let name = branch.name().ok().flatten()?.to_string();
+            let name = branch.name().ok()?.to_string();
             let when = branch.get().peel_to_commit().ok()?.time().seconds();
             Some(story::BranchRef {
                 name,
@@ -3378,7 +3382,7 @@ fn checkout(root: &Path, name: &str) -> Result<String, String> {
                 .map_err(|error| error.message().to_string())?
                 .flatten()
                 .find(|(branch, _)| {
-                    branch.name().ok().flatten().is_some_and(|full| {
+                    branch.name().ok().is_some_and(|full| {
                         full.split_once('/').is_some_and(|(_, rest)| rest == name)
                     })
                 })
@@ -3489,7 +3493,7 @@ fn bare_default_branch(repository: &git2::Repository) -> Option<String> {
         .and_then(|head| head.shorthand().ok().map(str::to_string))
         .and_then(|name| repository.find_branch(&name, git2::BranchType::Local).ok())
         .and_then(|branch| branch.upstream().ok())
-        .and_then(|upstream| upstream.name().ok().flatten().and_then(shorthand));
+        .and_then(|upstream| upstream.name().ok().and_then(shorthand));
     let configured = repository
         .config()
         .ok()
@@ -3891,8 +3895,11 @@ fn diff_lines(root: &Path, path: &Path) -> Diff {
     };
     let relative = path.strip_prefix(root).unwrap_or(path).to_path_buf();
     let mut options = git2::DiffOptions::new();
+    if options.pathspec(&relative).is_err() {
+        return Diff::default();
+    }
     options
-        .pathspec(&relative)
+        .update_index(false)
         .context_lines(story::CONTEXT_LINES)
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -5396,6 +5403,52 @@ mod tests {
         let mode = fs::metadata(&exe).expect("the binary").permissions().mode();
         assert_eq!(mode & 0o111, 0o111);
         assert_eq!(fs::read_dir(dir.path()).expect("the directory").count(), 3);
+    }
+
+    #[test]
+    fn reading_status_and_diffs_never_writes_the_index() {
+        let dir = tempfile::tempdir().expect("a temp directory");
+        let repository = git2::Repository::init(dir.path()).expect("a repository");
+        let who = git2::Signature::now("t", "t@example.com").expect("a signature");
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "one\n").expect("the file");
+        let mut index = repository.index().expect("the index");
+        index.add_path(Path::new("a.txt")).expect("staged");
+        index.write().expect("the index on disk");
+        let tree = repository
+            .find_tree(index.write_tree().expect("a tree"))
+            .expect("the tree");
+        repository
+            .commit(Some("HEAD"), &who, &who, "init", &tree, &[])
+            .expect("a commit");
+        let on_disk = || fs::read(repository.path().join("index")).expect("the index");
+        let reads: [(&str, &dyn Fn()); 3] = [
+            ("status", &|| {
+                super::git_status(dir.path()).expect("a status");
+            }),
+            ("hunks", &|| {
+                file_hunks(dir.path(), story::Inventory::Worktree, &[]);
+            }),
+            ("diff", &|| {
+                super::diff_lines(dir.path(), &file);
+            }),
+        ];
+
+        let mut wrote = Vec::new();
+        for (days, (name, read)) in (1..).zip(reads) {
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .expect("the file")
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(days * 86_400))
+                .expect("a timestamp the index does not hold");
+            let before = on_disk();
+            read();
+            if on_disk() != before {
+                wrote.push(name);
+            }
+        }
+        assert_eq!(wrote, Vec::<&str>::new());
     }
 
     #[test]
