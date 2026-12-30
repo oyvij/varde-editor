@@ -3041,7 +3041,7 @@ fn on_key_2(state: &State, next: State, event: Event, _wheeled: bool) -> Answere
             Ok(walk_key(state, next, 'D'))
         }
 
-        Event::Key(key @ ('1' | '2' | '3')) if matches!(state.modal, Modal::Prediction { .. }) => {
+        Event::Key(key @ '1'..='3') if matches!(state.modal, Modal::Prediction { .. }) => {
             Ok(pick_prediction(state, next, key))
         }
 
